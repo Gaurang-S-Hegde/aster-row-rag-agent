@@ -269,15 +269,18 @@ def search_chunks(
     top_k: int = 5,
 ) -> list:
     """
-    Search the vector index for relevant chunks.
+    Search the FAISS index and rerank the retrieved chunks.
 
-    Results are then reranked using:
-    - semantic similarity
-    - source authority
-    - keyword relevance
+    Retrieval uses semantic similarity first, then the existing
+    authority and keyword reranking logic. A larger candidate pool
+    is used so that relevant documents such as current and legacy
+    policy versions are not lost before reranking.
     """
 
     if not query or not query.strip():
+        return []
+
+    if not chunks:
         return []
 
     query_embedding = embedding_model.encode(
@@ -286,29 +289,96 @@ def search_chunks(
         normalize_embeddings=True,
     )
 
+    # Retrieve a larger candidate pool before reranking.
+    # This is important because authority/keyword ranking happens
+    # after semantic retrieval.
+    candidate_k = min(
+        max(top_k * 4, 20),
+        len(chunks),
+    )
+
     scores, indices = index.search(
         query_embedding,
-        top_k,
+        candidate_k,
     )
 
     results = []
+    seen_chunk_ids = set()
 
     for score, index_position in zip(
         scores[0],
         indices[0],
     ):
-
         if index_position < 0:
             continue
 
-        chunk = chunks[
-            index_position
-        ].copy()
+        chunk = chunks[int(index_position)].copy()
 
+        chunk_id = chunk.get("chunk_id")
+
+        if chunk_id in seen_chunk_ids:
+            continue
+
+        seen_chunk_ids.add(chunk_id)
         chunk["score"] = float(score)
-
         results.append(chunk)
 
+    # Also add chunks with strong lexical matches. This helps exact
+    # entities such as TrailPlus, Canada, Germany, warranty, and
+    # Breeze Tumbler when the embedding rank is not high enough.
+    query_words = set(
+        re.findall(
+            r"\b[a-zA-Z0-9]+\b",
+            query.lower(),
+        )
+    )
+
+    stop_words = {
+        "the", "a", "an", "is", "are", "was", "were",
+        "do", "does", "did", "i", "me", "my", "you",
+        "your", "we", "our", "what", "when", "where",
+        "how", "can", "could", "would", "should", "to",
+        "for", "of", "and", "or", "in", "on", "with",
+        "about", "it", "this", "that",
+    }
+
+    query_words -= stop_words
+
+    for chunk in chunks:
+        chunk_id = chunk.get("chunk_id")
+
+        if chunk_id in seen_chunk_ids:
+            continue
+
+        filename = str(
+            chunk.get("filename", "")
+        ).lower()
+
+        content = str(
+            chunk.get("content", "")
+        ).lower()
+
+        searchable_text = (
+            filename + " " + content
+        )
+
+        matches = sum(
+            1
+            for word in query_words
+            if word in searchable_text
+        )
+
+        # Add only meaningful lexical matches. Keeping this threshold
+        # low allows exact policy/product/country names to be recovered.
+        if matches > 0:
+            candidate = chunk.copy()
+            candidate["score"] = 0.0
+            candidate["keyword_candidate_score"] = matches
+            results.append(candidate)
+            seen_chunk_ids.add(chunk_id)
+
+    # Existing reranking knows about semantic similarity, source
+    # authority, filenames, and return-policy preference.
     return rerank_results(
         results,
         query,
